@@ -24,6 +24,6 @@
     "noFallthroughCasesInSwitch": true,
     "forceConsistentCasingInFileNames": true
   },
-  "include": ["src", "server", "packages"],
+  "include": ["apps/web/src", "server", "packages"],
   "exclude": ["node_modules", "dist"]
 }

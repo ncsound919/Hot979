@@ -1,18 +1,30 @@
-import { useState, useRef, useEffect, useCallback } from 'react';
-import LCDScreen from './LCDScreen';
-import PadBank from './PadBank';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { CalendarDays, Newspaper, Pause, Play, Radio, Ticket } from 'lucide-react';
+import type { LucideIcon } from 'lucide-react';
+import LiveView from './LiveView';
+import ScheduleView from './ScheduleView';
 import NewsView from './NewsView';
+import EventsView from './EventsView';
 import { STATION } from '@shared/content/station';
-
-type PlaybackStatus = 'idle' | 'loading' | 'playing' | 'error' | 'reconnecting';
+import { NEWS_ENABLED } from '../lib/api';
+import type { AppTab, PlaybackStatus } from '../types';
 
 const STALL_TIMEOUT_MS = 8000;
 const MAX_RECONNECT_ATTEMPTS = 5;
 
+const NAV: { id: AppTab; label: string; icon: LucideIcon }[] = [
+  { id: 'live', label: 'Live', icon: Radio },
+  { id: 'guide', label: 'Guide', icon: CalendarDays },
+  { id: 'news', label: 'The Wire', icon: Newspaper },
+  { id: 'events', label: 'Events', icon: Ticket },
+];
+
+const NAV_ITEMS = NAV.filter((item) => NEWS_ENABLED || item.id !== 'news');
+
 export default function MPCPlayer() {
   const [status, setStatus] = useState<PlaybackStatus>('idle');
   const [volume, setVolume] = useState(0.8);
-  const [currentView, setCurrentView] = useState<'player' | 'news'>('player');
+  const [tab, setTab] = useState<AppTab>('live');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -21,21 +33,25 @@ export default function MPCPlayer() {
   const reconnectAttemptsRef = useRef(0);
   const wakeLockRef = useRef<WakeLockSentinel | null>(null);
 
-  // Store latest versions of callbacks in refs so audio event listeners
-  // registered once (on mount) always call the current implementation without
-  // stale closures.
+  // Latest status/callbacks in refs so listeners registered once on mount
+  // never call stale closures.
   const statusRef = useRef<PlaybackStatus>('idle');
-  useEffect(() => { statusRef.current = status; }, [status]);
+  useEffect(() => {
+    statusRef.current = status;
+  }, [status]);
 
-  const streamUrl = STATION.streamUrl;
+  const streamUrl = (import.meta.env.VITE_STREAM_URL ?? '').trim() || STATION.streamUrl;
   const isPlaying = status === 'playing';
+  const isBusy = status === 'loading' || status === 'reconnecting';
 
   const requestWakeLock = useCallback(async () => {
     try {
       if ('wakeLock' in navigator) {
         wakeLockRef.current = await (navigator as any).wakeLock.request('screen');
       }
-    } catch {}
+    } catch {
+      /* wake lock is best-effort */
+    }
   }, []);
 
   const releaseWakeLock = useCallback(() => {
@@ -50,8 +66,6 @@ export default function MPCPlayer() {
     }
   }, []);
 
-  // reconnectRef allows event listeners set up once on mount to always call
-  // the latest reconnect without capturing a stale closure.
   const reconnectRef = useRef<() => void>(() => {});
   const startStreamRef = useRef<() => void>(() => {});
   const stopStreamRef = useRef<() => void>(() => {});
@@ -92,14 +106,16 @@ export default function MPCPlayer() {
     startStreamRef.current();
   }, [stopStallWatch, hardResetAudio]);
 
-  // Keep reconnectRef current
-  useEffect(() => { reconnectRef.current = reconnect; }, [reconnect]);
+  useEffect(() => {
+    reconnectRef.current = reconnect;
+  }, [reconnect]);
 
   const startStream = useCallback(() => {
     if (!audioRef.current) return;
     setStatus('loading');
     setErrorMessage(null);
-    audioRef.current.src = `${streamUrl}?_=${Date.now()}`;
+    const cacheBuster = streamUrl.includes('?') ? '&' : '?';
+    audioRef.current.src = `${streamUrl}${cacheBuster}_=${Date.now()}`;
     audioRef.current
       .play()
       .then(() => {
@@ -117,8 +133,9 @@ export default function MPCPlayer() {
       });
   }, [streamUrl, startStallWatch, requestWakeLock]);
 
-  // Keep startStreamRef current
-  useEffect(() => { startStreamRef.current = startStream; }, [startStream]);
+  useEffect(() => {
+    startStreamRef.current = startStream;
+  }, [startStream]);
 
   const stopStream = useCallback(() => {
     hardResetAudio();
@@ -130,8 +147,9 @@ export default function MPCPlayer() {
     updatePlaybackState('none');
   }, [hardResetAudio, stopStallWatch, releaseWakeLock]);
 
-  // Keep stopStreamRef current
-  useEffect(() => { stopStreamRef.current = stopStream; }, [stopStream]);
+  useEffect(() => {
+    stopStreamRef.current = stopStream;
+  }, [stopStream]);
 
   const togglePlay = useCallback(() => {
     if (status === 'playing' || status === 'reconnecting' || status === 'loading') {
@@ -141,8 +159,9 @@ export default function MPCPlayer() {
     }
   }, [status, startStream, stopStream]);
 
-  // Keep togglePlayRef current
-  useEffect(() => { togglePlayRef.current = togglePlay; }, [togglePlay]);
+  useEffect(() => {
+    togglePlayRef.current = togglePlay;
+  }, [togglePlay]);
 
   const setupMediaSession = useCallback(() => {
     if (!('mediaSession' in navigator)) return;
@@ -155,13 +174,12 @@ export default function MPCPlayer() {
         { src: STATION.logoUrl || '/icons/icon-512.png', sizes: '512x512', type: 'image/png' },
       ],
     });
-    // Use refs so the Media Session handlers always call the latest callbacks
     navigator.mediaSession.setActionHandler('play', () => togglePlayRef.current());
     navigator.mediaSession.setActionHandler('pause', () => togglePlayRef.current());
     navigator.mediaSession.setActionHandler('stop', () => stopStreamRef.current());
   }, []);
 
-  // Mount-time setup: create Audio element and register stable event listeners
+  // Mount-time setup: one audio element with stable listeners.
   useEffect(() => {
     audioRef.current = new Audio();
     audioRef.current.crossOrigin = 'anonymous';
@@ -170,7 +188,6 @@ export default function MPCPlayer() {
     audioRef.current.addEventListener('timeupdate', () => {
       lastTimeUpdateRef.current = Date.now();
     });
-    // Use refs so the handlers always invoke the latest reconnect
     audioRef.current.addEventListener('error', () => {
       const s = statusRef.current;
       if (s === 'playing' || s === 'loading') reconnectRef.current();
@@ -208,98 +225,129 @@ export default function MPCPlayer() {
     return () => document.removeEventListener('visibilitychange', handleVisibility);
   }, [status, requestWakeLock]);
 
-  const marqueeText = STATION.promoMessage;
+  const statusCopy =
+    status === 'playing'
+      ? 'On air'
+      : status === 'loading'
+        ? 'Tuning in'
+        : status === 'reconnecting'
+          ? 'Reconnecting'
+          : status === 'error'
+            ? 'Offline'
+            : 'Standby';
 
   return (
-    <div className="min-h-screen bg-zinc-950 flex items-center justify-center p-4">
-      <div className="w-full max-w-sm bg-zinc-900 rounded-2xl border border-zinc-700 shadow-2xl overflow-hidden">
-        {/* Header */}
-        <div className="bg-zinc-800 px-4 py-3 flex items-center justify-between border-b border-zinc-700">
-          <span className="text-white font-bold text-sm tracking-widest">{STATION.name}</span>
-          <div className="flex items-center gap-2 text-zinc-400 text-xs">
-            <span>{STATION.callsign}</span>
-            <span>&nbsp;·&nbsp;</span>
-            <span>{STATION.tagline}</span>
+    <div className="relative mx-auto flex h-full w-full max-w-md flex-col">
+      {/* Header */}
+      <header className="relative z-20 flex shrink-0 items-center justify-between gap-3 px-4 pb-4 pt-[calc(env(safe-area-inset-top)+1rem)]">
+        <div className="flex min-w-0 items-center gap-2.5">
+          <div className="grid h-9 w-9 shrink-0 place-items-center rounded-full border border-white/[0.08] bg-panel">
+            <Radio size={15} strokeWidth={2} className="text-hot" />
+          </div>
+          <div className="min-w-0 leading-none">
+            <p className="truncate font-display text-[14px] font-semibold tracking-[0.16em] text-white">
+              {STATION.name}
+            </p>
+            <p className="mt-1.5 truncate text-[9px] uppercase tracking-[0.16em] text-white/30">
+              {STATION.frequency} FM · Raleigh
+            </p>
           </div>
         </div>
 
-        {/* Status bar */}
-        <div className="bg-zinc-900 px-4 py-1 text-center">
-          <span className="text-xs text-zinc-400">
-            {status === 'reconnecting'
-              ? 'Reconnecting…'
-              : status === 'loading'
-              ? 'Connecting…'
-              : 'Studio Live'}
-          </span>
+        <div
+          className={`flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-1 font-mono text-[8px] uppercase tracking-[0.14em] transition-colors ${
+            isPlaying
+              ? 'border-hot/25 bg-hot/[0.08] text-hot-soft'
+              : 'border-white/[0.07] bg-panel text-white/35'
+          }`}
+        >
+          <span
+            className={`h-1.5 w-1.5 rounded-full ${isPlaying ? 'live-dot bg-hot' : 'bg-white/25'}`}
+          />
+          {statusCopy}
         </div>
+      </header>
 
-        {/* Error message */}
-        {errorMessage && (
-          <div className="bg-red-950 border-b border-red-800 px-4 py-2">
-            <p className="text-red-300 text-xs text-center">{errorMessage}</p>
-          </div>
+      {/* Views */}
+      <main
+        key={tab}
+        className="no-scrollbar fade-up relative z-10 flex-1 overflow-y-auto overscroll-contain px-4 pb-8"
+      >
+        {tab === 'live' && (
+          <LiveView
+            status={status}
+            volume={volume}
+            errorMessage={errorMessage}
+            onTogglePlay={togglePlay}
+            onVolumeChange={setVolume}
+            onOpenTab={setTab}
+            newsEnabled={NEWS_ENABLED}
+          />
         )}
+        {tab === 'guide' && <ScheduleView />}
+        {tab === 'news' && NEWS_ENABLED && <NewsView />}
+        {tab === 'events' && <EventsView />}
+      </main>
 
-        {/* LCD + Pads */}
-        {currentView === 'player' && (
-          <div className="p-4 space-y-4">
-            <LCDScreen status={status} isPlaying={isPlaying} />
-            <div className="flex justify-center">
-              <button
-                onClick={togglePlay}
-                className="w-16 h-16 rounded-full bg-red-600 hover:bg-red-500 active:scale-95 transition-all flex items-center justify-center shadow-lg"
-                aria-label={isPlaying ? 'Stop stream' : 'Play stream'}
-              >
-                {status === 'loading' || status === 'reconnecting' ? (
-                  <span className="w-5 h-5 border-2 border-white border-t-transparent rounded-full animate-spin" />
-                ) : isPlaying ? (
-                  <span className="w-4 h-4 bg-white rounded-sm" />
-                ) : (
-                  <span className="w-0 h-0 border-l-[18px] border-l-white border-y-[11px] border-y-transparent ml-1" />
-                )}
-              </button>
-            </div>
-          </div>
-        )}
-
-        {/* Nav */}
-        <div className="border-t border-zinc-700 px-4 py-2">
-          <p className="text-zinc-500 text-xs text-center tracking-widest uppercase">Studio Command Center</p>
-        </div>
-
-        {/* Pad bank */}
-        {currentView === 'player' && (
-          <div className="px-4 pb-4">
-            <PadBank
-              status={status}
-              onViewChange={setCurrentView}
-              currentView={currentView}
+      {/* Dock */}
+      <div className="relative z-20 shrink-0 border-t border-white/[0.06] bg-ink/95 backdrop-blur-xl">
+        {tab !== 'live' && (
+          <div className="flex items-center gap-3 border-b border-white/[0.04] px-4 py-2.5">
+            <img
+              src="/images/hero.jpg"
+              alt=""
+              className="h-9 w-9 shrink-0 rounded-xl border border-white/[0.06] object-cover"
             />
-            <div className="mt-3 flex justify-between items-center">
-              <span className="text-zinc-500 text-xs">{STATION.name}</span>
-              <span className="text-zinc-500 text-xs">
-                {isPlaying
-                  ? 'ON AIR / SPINNING'
-                  : status === 'reconnecting'
-                  ? 'RECONNECTING'
-                  : 'TURNTABLE IDLE'}
-              </span>
+            <div className="min-w-0 flex-1">
+              <p className="truncate text-[12px] font-medium text-white">{STATION.name}</p>
+              <p className="truncate text-[9px] uppercase tracking-[0.14em] text-white/30">
+                {isPlaying ? 'Live right now' : isBusy ? 'Tuning in…' : 'Tap play to listen'}
+              </p>
             </div>
+            <button
+              onClick={togglePlay}
+              aria-label={isPlaying ? 'Stop stream' : 'Play stream'}
+              className="grid h-8 w-8 shrink-0 place-items-center rounded-full bg-white text-ink transition-transform active:scale-95"
+            >
+              {isBusy ? (
+                <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-ink/25 border-t-ink" />
+              ) : isPlaying ? (
+                <Pause size={13} fill="currentColor" />
+              ) : (
+                <Play size={13} fill="currentColor" className="ml-0.5" />
+              )}
+            </button>
           </div>
         )}
 
-        {/* News view */}
-        {currentView === 'news' && <NewsView />}
-
-        {/* Promo marquee */}
-        {marqueeText && (
-          <div className="bg-zinc-800 border-t border-zinc-700 overflow-hidden py-1">
-            <div className="whitespace-nowrap animate-marquee text-xs text-zinc-400 inline-block">
-              &nbsp;&nbsp;{marqueeText}&nbsp;&nbsp;&nbsp;&nbsp;{marqueeText}&nbsp;&nbsp;
-            </div>
-          </div>
-        )}
+        <nav
+          className={`grid ${NEWS_ENABLED ? 'grid-cols-4' : 'grid-cols-3'} px-2 pb-[calc(env(safe-area-inset-bottom)+0.4rem)] pt-1`}
+        >
+          {NAV_ITEMS.map(({ id, label, icon: Icon }) => {
+            const active = tab === id;
+            return (
+              <button
+                key={id}
+                onClick={() => setTab(id)}
+                aria-current={active ? 'page' : undefined}
+                className="flex flex-col items-center gap-1.5 rounded-xl py-2 transition-colors"
+              >
+                <Icon
+                  size={19}
+                  strokeWidth={active ? 2.1 : 1.8}
+                  className={active ? 'text-hot' : 'text-white/30'}
+                />
+                <span
+                  className={`text-[9.5px] tracking-wide ${
+                    active ? 'font-medium text-white/90' : 'text-white/30'
+                  }`}
+                >
+                  {label}
+                </span>
+              </button>
+            );
+          })}
+        </nav>
       </div>
     </div>
   );
